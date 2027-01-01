@@ -4,8 +4,8 @@
 // and dsh-better-sidebar): CJS factory + ModuleLoader wrapper. React is
 // available via require("react"); slot components receive framework standard
 // hooks (useSessions / useWorkspaces) through props. The host half's HTTP
-// routes (/archived/unarchive and /archived/delete*) are called with plain fetch on
-// the same origin.
+// routes (/archived/entries and /archived/delete*) are called with plain fetch
+// on the same origin.
 //
 // Every plugin surface is a DSH component instead of a hand-rolled copy of one:
 // popups are the DSH `Menu`, the permanent-delete gate is DSH's own
@@ -57,15 +57,6 @@ window.__ModuleLoader__.load({
     var RIGHT_PANEL_ID = 'dsh-better-archive'
 
     /**
-     * Sessions whose physical deletion is scheduled for the next DSH restart,
-     * shared across every mounted copy of the archive section (settings and
-     * the right-Sidebar pane read the same global archive state). Kept at
-     * module level so a remount starts from the last known set instead of an
-     * empty array, which would flash scheduled rows for one frame.
-     */
-    var pendingDeleteIdsCache = []
-
-    /**
      * The client root context, attached by `apply()`.
      *
      * Slot components are rendered far from `apply` and never receive `ctx` as
@@ -79,26 +70,6 @@ window.__ModuleLoader__.load({
     /** One service face, or undefined when this client does not publish it. */
     function service(name) {
       return clientContext === undefined ? undefined : clientContext.get(name)
-    }
-
-    /** The one update path for the cache, so every mount stays in step. */
-    function applyPendingDeleteIds(ids) {
-      pendingDeleteIdsCache = ids
-    }
-
-    /**
-     * Remove one id from the shared restart-pending cache, answering whether
-     * the cache changed so the caller can mirror the new set into its state.
-     * Both unarchive entry points (the single row action and the batch bar)
-     * depend on this drop — a missing definition here breaks every unarchive.
-     */
-    function dropPendingDeleteId(id) {
-      var index = pendingDeleteIdsCache.indexOf(String(id))
-      if (index === -1) return false
-      var next = pendingDeleteIdsCache.slice()
-      next.splice(index, 1)
-      applyPendingDeleteIds(next)
-      return true
     }
 
     // Only what the DSH components cannot express lives here: they bring their own
@@ -196,8 +167,7 @@ window.__ModuleLoader__.load({
       confirmDeleteAction: '永久删除',
       cancel: '取消',
       close: '关闭',
-      unresolvedDeletions: '有 {count} 条归档记录已找不到会话文件，未能删除。',
-      pendingLoadFailed: '无法读取待删除状态，请稍后重试。',
+      unresolvedDeletions: '有 {count} 条归档记录已找不到会话数据，未能删除。',
       unarchiveUnavailable: '工作区服务尚未就绪，暂时无法取消归档。',
       rightSidebarDescription: '查看和管理已归档的聊天',
       entryCardTitle: '面板入口',
@@ -240,8 +210,7 @@ window.__ModuleLoader__.load({
       confirmDeleteAction: 'Delete permanently',
       cancel: 'Cancel',
       close: 'Close',
-      unresolvedDeletions: '{count} archived record(s) no longer have a session file and were left in place.',
-      pendingLoadFailed: 'Unable to load pending deletion status. Try again later.',
+      unresolvedDeletions: '{count} archived record(s) no longer have stored session data and were left in place.',
       unarchiveUnavailable: 'The workspace service is not ready yet; unarchiving is unavailable.',
       rightSidebarDescription: 'View and manage archived chats',
       entryCardTitle: 'Panel entry',
@@ -429,11 +398,6 @@ window.__ModuleLoader__.load({
       // DSH's destructive gate stays inert until the operator ticks the
       // acknowledgement box, so this resets on every open (see requestDelete).
       var [acknowledged, setAcknowledged] = React.useState(false)
-      // Seeded from the module-level cache: a scheduled (restart-pending)
-      // deletion hides its row through this list, and a fresh mount that
-      // started from an empty array would flash the row for one frame until
-      // the /archived/pending fetch returned.
-      var [pendingDeleteIds, setPendingDeleteIds] = React.useState(pendingDeleteIdsCache.slice())
       // Multi-select management mode: off by default so the panel looks exactly
       // as before; entering it swaps the row actions for checkboxes and a batch
       // bar, and leaving it (or watching the archive set change) drops the picks.
@@ -442,12 +406,7 @@ window.__ModuleLoader__.load({
 
       var archivedIds = wsState ? wsState.archivedSessionIds : []
       var archivedSignature = (archivedIds || []).map(String).join('|')
-      // Display-only: sessions whose deletion is scheduled (pendingDeletion)
-      // are filtered out so that UI displays them as directly deleted / gone.
-      // The underlying host deletion flow is unchanged.
-      var allRows = (archivedIds || []).filter(function (id) {
-        return pendingDeleteIds.indexOf(String(id)) === -1
-      }).map(function (id) {
+      var allRows = (archivedIds || []).map(function (id) {
         var sid = String(id)
         var summary = list && list.byId ? list.byId[sid] : undefined
         return {
@@ -487,58 +446,7 @@ window.__ModuleLoader__.load({
         if (members.length) groups.push({ key: key, label: projectOf(key), rows: members })
       })
 
-      /**
-       * Mount-time full sync of the restart-pending set. Every later change is
-       * mirrored from the response that caused it (see mergeScheduledDeletions /
-       * forgetPendingDeletion), so no action pays a second round trip — and a
-       * failing pending read can no longer report an error right after an action
-       * that already succeeded.
-       */
-      function refreshPendingDeletions() {
-        return fetch('/archived/pending')
-          .then(function (r) {
-            return r.json().catch(function () { return {} }).then(function (res) {
-              if (!r.ok || !Array.isArray(res.pending)) throw new Error('pending state unavailable')
-              var ids = res.pending.map(String)
-              applyPendingDeleteIds(ids)
-              setPendingDeleteIds(ids)
-            })
-          })
-          .catch(function () { setError(tr('pendingLoadFailed')) })
-      }
-      React.useEffect(function () {
-        refreshPendingDeletions()
-      }, [])
-
-      /**
-       * Mirror the restart-pending ids a response reports into the shared cache.
-       *
-       * A scheduled (restart-pending) deletion is known the moment its response
-       * lands, so the row hides immediately and a remount does not flash it back.
-       * Applied to failed responses too: the bulk delete routes name the sessions
-       * they already scheduled before the record that failed.
-       */
-      function mergeScheduledDeletions(res) {
-        if (!res || !Array.isArray(res.scheduled) || res.scheduled.length === 0) return
-        var merged = pendingDeleteIdsCache.slice()
-        for (var i = 0; i < res.scheduled.length; i++) {
-          var id = String(res.scheduled[i])
-          if (merged.indexOf(id) === -1) merged.push(id)
-        }
-        applyPendingDeleteIds(merged)
-        setPendingDeleteIds(merged)
-      }
-
-      /**
-       * Drop one id the host has just unarchived. Unarchiving clears that
-       * session's pending marker host-side, so the id cannot be restart-pending
-       * any more and re-reading the whole set to learn that is wasted work.
-       */
-      function forgetPendingDeletion(id) {
-        if (dropPendingDeleteId(id)) setPendingDeleteIds(pendingDeleteIdsCache.slice())
-      }
-
-      /** Every action converges here: clear the busy flag. Pending state rides its own response. */
+      /** Every action converges here: clear the busy flag. */
       function settle() {
         setBusy(false)
       }
@@ -553,9 +461,6 @@ window.__ModuleLoader__.load({
         })
           .then(function (r) {
             return r.json().catch(function () { return {} }).then(function (res) {
-              // Mirror committed work before the error check: a failed bulk
-              // request still reports what it scheduled on the way.
-              mergeScheduledDeletions(res)
               if (!r.ok || (res && res.error)) {
                 throw new Error(res && res.error ? res.error : 'Request failed (' + r.status + ')')
               }
@@ -588,11 +493,7 @@ window.__ModuleLoader__.load({
        * `workspace/session-unarchiving` providers, and installs the returned
        * archive set into the shared model — so the session tree, this panel and
        * DSH's own surfaces all update from one authoritative reply. The plugin
-       * keeps no unarchive route of its own.
-       *
-       * Only the pending-deletion marker is still ours: a session scheduled for
-       * physical deletion must have that marker cleared, or the next restart
-       * would delete the very session the user just restored.
+       * keeps no unarchive route and no restart-pending bookkeeping of its own.
        *
        * @returns true on success, false when the Host refused (the caller shows
        *   the error through `setError`).
@@ -610,18 +511,7 @@ window.__ModuleLoader__.load({
         ids.forEach(function (id) {
           chain = chain.then(function (ok) {
             if (!ok) return false
-            return workspaces.unarchiveSession(id).then(function () {
-              // The archive set is DSH's business; the deletion marker is ours,
-              // and it must go before the next restart would honour it.
-              return fetch('/archived/clear-pending', {
-                method: 'POST',
-                headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ sessionId: id }),
-              }).catch(function () {}).then(function () {
-                forgetPendingDeletion(id)
-                return true
-              })
-            })
+            return workspaces.unarchiveSession(id).then(function () { return true })
           })
         })
         return chain.catch(function (error) {
@@ -717,7 +607,6 @@ window.__ModuleLoader__.load({
         setError('')
         return unarchiveViaHost(ids).then(function (ok) {
           setBusy(false)
-          setPendingDeleteIds(pendingDeleteIdsCache.slice())
           return ok
         })
       }
@@ -1254,8 +1143,13 @@ window.__ModuleLoader__.load({
       // withdrawn when it goes off, so the change needs no page reload.
       var entryPrefs = { sidebarEntry: true, settingsEntry: true }
       var entryListeners = []
-      var sidebarSurfaces = []
-      var settingsSurface
+      // The right-Sidebar tab registry while its provider is live (set by the
+      // `ctx.inject(['sidebarRightTabs'], ...)` callback below), and the
+      // disposers for whichever surfaces the current preference has mounted.
+      var sidebarTabs
+      var sidebarStops = null
+      var settingsStop = null
+      var disposed = false
 
       function notifyEntries() {
         entryListeners.slice().forEach(function (listener) {
@@ -1267,57 +1161,25 @@ window.__ModuleLoader__.load({
         })
       }
 
-      /** Reconcile the registered surfaces with the current preference. */
-      function applyEntryPrefs() {
-        if (entryPrefs.sidebarEntry && sidebarSurfaces.length === 0) {
-          sidebarSurfaces = registerSidebarSurfaces()
-        } else if (!entryPrefs.sidebarEntry && sidebarSurfaces.length > 0) {
-          sidebarSurfaces.splice(0).forEach(function (stop) {
-            try { stop() } catch (error) { console.warn('[dsh-better-archive] withdraw failed:', error) }
-          })
-        }
-        if (entryPrefs.settingsEntry && settingsSurface === undefined) {
-          settingsSurface = registerSettingsSurface()
-        } else if (!entryPrefs.settingsEntry && settingsSurface !== undefined) {
-          var stopSettings = settingsSurface
-          settingsSurface = undefined
-          try { stopSettings() } catch (error) { console.warn('[dsh-better-archive] withdraw failed:', error) }
+      function disposeStops(stops) {
+        for (var index = stops.length - 1; index >= 0; index -= 1) {
+          try { stops[index]() } catch (error) { console.warn('[dsh-better-archive] withdraw failed:', error) }
         }
       }
 
-      function setEntryPrefs(next) {
-        entryPrefs = {
-          sidebarEntry: next.sidebarEntry !== false,
-          settingsEntry: next.settingsEntry !== false,
-        }
-        applyEntryPrefs()
-        notifyEntries()
-      }
-
-      // ------------------------- right sidebar surface -------------------------
-      // address — with a guide entry, its body under the keyed
-      // `sidebar.right.pane.tab` seat and the chip glyph under the title seat,
-      // both keyed by the type's `id`.
-      //
-      // `sidebarRightTabs` and `sidebarRight` are both supplied inside the
-      // right-Sidebar feature's own apply, and `dsh.client.inject` adds no
-      // activation dependency for them and cannot: activation order between
-      // bundles is not guaranteed. So the type registers as soon as the face
-      // exists instead of once at activation — retried briefly below, and the
-      // Settings section (which needs neither face) keeps working on its own.
-      // That is the difference between one missing entry point and a plugin
-      // that does not activate at all.
-      //
-      // Read it with `get` only: an undeclared service property access throws.
-      //
-      // Every registration below returns its own disposer, so withdrawing the
-      // entry (the settings card's sidebar switch) is a plain call: the tab type
-      // leaves the registry and the two keyed seats drop their bodies with it.
-      function registerSidebarSurfaces() {
+      // 0.4.0 slot contract: a slot must be declared before anyone registers
+      // into it. Registering directly into a slot owned by another package
+      // throws `slot "<name>" is not declared` during activation if that
+      // package's declaration has not landed yet. `slots.inject(name, callback)`
+      // waits for the declaration, runs the callback whenever it (re)appears,
+      // and disposes what the callback returns when it collapses. Every
+      // contribution below therefore goes through inject and returns
+      // `slots.register`'s own disposer from the callback.
+      function mountSidebarSurfaces() {
+        if (disposed || !entryPrefs.sidebarEntry || sidebarTabs === undefined || sidebarStops !== null) return
         var stops = []
-        var tabs = ctx.get('sidebarRightTabs')
-        if (tabs !== undefined) {
-          stops.push(tabs.register({
+        try {
+          stops.push(sidebarTabs.register({
             id: RIGHT_PANEL_ID,
             kind: RIGHT_PANEL_KIND,
             title: function () { return t('nav') },
@@ -1332,29 +1194,108 @@ window.__ModuleLoader__.load({
               icon: ui.IconArchiveOutlineRegular,
             }],
           }))
-        } else {
-          console.warn('[dsh-better-archive] right sidebar unavailable; only the settings section is registered')
+          stops.push(slots.inject('sidebar.right.pane.tab', function () {
+            return slots.register({
+              name: 'sidebar.right.pane.tab',
+              key: RIGHT_PANEL_ID,
+            }, ArchivedRightTab)
+          }))
+          stops.push(slots.inject('sidebar.right.pane.tab.title', function () {
+            return slots.register({
+              name: 'sidebar.right.pane.tab.title',
+              key: RIGHT_PANEL_ID,
+            }, ArchivedTabTitle)
+          }))
+          sidebarStops = stops
+        } catch (error) {
+          disposeStops(stops)
+          console.warn('[dsh-better-archive] right sidebar surfaces unavailable:', error)
         }
-        stops.push(slots.register({
-          name: 'sidebar.right.pane.tab',
-          key: RIGHT_PANEL_ID,
-        }, ArchivedRightTab))
-        stops.push(slots.register({
-          name: 'sidebar.right.pane.tab.title',
-          key: RIGHT_PANEL_ID,
-        }, ArchivedTabTitle))
-        return stops
       }
 
-      function registerSettingsSurface() {
-        return slots.register({
-          name: 'settings.section',
-          id: PANEL_ID,
-          order: 100,
-          label: function () { return t('nav') },
-          locale: LOCALE_NS,
-        }, ArchivedSection)
+      function unmountSidebarSurfaces() {
+        if (sidebarStops === null) return
+        var stops = sidebarStops
+        sidebarStops = null
+        disposeStops(stops)
       }
+
+      function mountSettingsSurface() {
+        if (disposed || !entryPrefs.settingsEntry || settingsStop !== null) return
+        settingsStop = slots.inject('settings.section', function () {
+          return slots.register({
+            name: 'settings.section',
+            id: PANEL_ID,
+            order: 100,
+            label: function () { return t('nav') },
+            locale: LOCALE_NS,
+          }, ArchivedSection)
+        })
+      }
+
+      function unmountSettingsSurface() {
+        if (settingsStop === null) return
+        var stop = settingsStop
+        settingsStop = null
+        try { stop() } catch (error) { console.warn('[dsh-better-archive] withdraw failed:', error) }
+      }
+
+      /** Reconcile the registered surfaces with the current preference. */
+      function applyEntryPrefs() {
+        if (entryPrefs.sidebarEntry) mountSidebarSurfaces()
+        else unmountSidebarSurfaces()
+        if (entryPrefs.settingsEntry) mountSettingsSurface()
+        else unmountSettingsSurface()
+      }
+
+      function setEntryPrefs(next) {
+        entryPrefs = {
+          sidebarEntry: next.sidebarEntry !== false,
+          settingsEntry: next.settingsEntry !== false,
+        }
+        applyEntryPrefs()
+        notifyEntries()
+      }
+
+      // ------------------------- right sidebar surface -------------------------
+      // The archive entry is a right-Sidebar tab type — its identity and address
+      // — with a guide entry, its body under the keyed `sidebar.right.pane.tab`
+      // seat and the chip glyph under the title seat, both keyed by the type's
+      // `id`.
+      //
+      // `sidebarRightTabs` is supplied inside the right-Sidebar feature's own
+      // apply, and `dsh.client.inject` adds no activation dependency for it
+      // (and cannot: activation order between bundles is not guaranteed). The
+      // old code read it once at activation and only warned when it was not
+      // there yet. `ctx.inject` waits for the service instead: the callback
+      // runs as soon as it exists, its child fiber tears the surfaces down if
+      // the service is replaced, and the settings section plus the plugin card
+      // (which need neither face) stay active regardless.
+      ctx.inject(['sidebarRightTabs'], function (sidebarCtx) {
+        var tabs = sidebarCtx.get('sidebarRightTabs')
+        if (tabs === undefined) return
+        sidebarTabs = tabs
+        sidebarCtx.effect(function () {
+          return function () {
+            if (sidebarTabs === tabs) {
+              sidebarTabs = undefined
+              unmountSidebarSurfaces()
+            }
+          }
+        }, 'dsh-better-archive: sidebar detach')
+        applyEntryPrefs()
+      })
+
+      // Tear owner-independent surfaces down when the plugin itself unloads;
+      // `slots.inject` controllers are disposed by Cordis with their effects,
+      // but the right-Sidebar tab registration is a plain registry entry.
+      ctx.effect(function () {
+        return function () {
+          disposed = true
+          unmountSidebarSurfaces()
+          unmountSettingsSurface()
+        }
+      }, 'dsh-better-archive: surfaces cleanup')
 
       // Register whatever the stored preference allows, then reconcile with the
       // Host. The defaults render both entries immediately, so a slow or failed
@@ -1403,13 +1344,14 @@ window.__ModuleLoader__.load({
       }
 
       // The plugin detail page's own settings card, keyed by the package name.
-      var cardRegistration = {
-        name: 'plugins.bundle.config',
-        key: 'dsh-better-archive',
-      }
-      ctx.effect(function () {
-        return slots.register(cardRegistration, EntrySettingsCard)
-      }, 'dsh-better-archive: entry settings card')
+      // That slot is declared by the plugin manager after its bundle list
+      // remote answers, so it too has to wait through `slots.inject`.
+      slots.inject('plugins.bundle.config', function () {
+        return slots.register({
+          name: 'plugins.bundle.config',
+          key: 'dsh-better-archive',
+        }, EntrySettingsCard)
+      })
 
       // Expose the live preference and the writer to the card through a store
       // the card subscribes to: the card is rendered by the plugin manager, not
@@ -1430,12 +1372,13 @@ window.__ModuleLoader__.load({
 
     exports.name = 'dsh-better-archive'
     /**
-     * Activation dependencies. `sidebarRightTabs` / `sidebarRight` /
-     * `uiWorkspace` are deliberately absent: their providers activate in their
-     * own order and `dsh.client.inject` adds no such wait, so requiring them
-     * here would leave the whole plugin inactive when one of them is late. The
-     * tab type registers when those faces appear, and the Settings section needs
-     * none of them.
+     * Activation dependencies. `sidebarRightTabs` is deliberately absent:
+     * requiring it here would leave the whole plugin inactive whenever the
+     * right-Sidebar feature is late or disabled. That one surface waits through
+     * `ctx.inject(['sidebarRightTabs'], ...)` inside `apply()`, while the
+     * Settings section and the plugin card do not depend on it. Slot
+     * contributions never need their owning packages here either —
+     * `ctx.slots.inject` waits for each slot declaration.
      */
     exports.inject = ['slots', 'locale']
     exports.apply = apply

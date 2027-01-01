@@ -22,10 +22,10 @@
 
 - 在 DSH 设置区提供独立的「已归档」页面。
 - 在会话区右侧的 Sidebar 提供一个「已归档」页面 tab：以 `sidebar://archive` 页面类型（kind `archive`）注册，引导页的入口胶囊打开它，chip 带归档图标，正文在面板窄列里沿用同一套搜索 / 筛选 / 排序 / 删除界面。0.7.0 曾引入的左侧一级页面与侧边导航行已在 0.8.1 移除，设置区与右侧栏是仅有的两个入口。
-- 归档本身不弹提示条：DSH 0.2.2 自己就会在归档时弹出 `workspace.toast`（带「撤销」和「筛选已归档会话」），插件不再叠加第二个。
+- 归档本身不弹提示条：DSH 自己就会在归档时弹出 `workspace.toast`（带「撤销」和「筛选已归档会话」），插件不再叠加第二个。
 - 按项目查看归档会话；支持关键词搜索、项目筛选，以及按更新时间或名称排序。
 - 一键取消归档。归档集合经由 workspace 快照推送，恢复的会话自动回到会话列表（0.8.3 起不再整表刷新，无列表重排闪动）。
-- 支持删除单个会话、某个项目下的全部归档会话，或清空全部归档会话；仍在使用的会话会在重启 DSH 后自动删除。永久删除走 DSH 自己的风险确认：需要先勾选「我已了解」才能按下确认按钮。
+- 支持删除单个会话、某个项目下的全部归档会话，或清空全部归档会话；存活中的会话也会立即停止并永久删除（由 DSH 自己的删除编排完成，无需重启 DSH）。永久删除走 DSH 自己的风险确认：需要先勾选「我已了解」才能按下确认按钮。
 - 多选管理：点击「选择」进入多选模式，点击行或复选框勾选任意多个会话，可配合搜索 / 筛选后「全选」，然后批量取消归档或批量删除；批量删除同样走勾选确认的风险门禁。
 - 页面文案跟随 DSH 的语言设置，中英文切换无需刷新页面。
 - 界面直接使用 DSH 自身的 UI 组件：弹出菜单是 DSH 的 `Menu`，永久删除确认是 DSH 的 `RiskConfirmation`，按钮、图标与卡片沿用同一套基础组件，因此外观、交互、键盘行为与明暗主题都和 DSH 保持一致。
@@ -41,7 +41,7 @@
 | 排序 / 项目筛选下拉的触发器 | `Button`（`ghost` 形状）+ DSH 设置页选择器同款底色 `--dsw-alias-bg-module-platform` |
 | 永久删除确认（单个 / 整个项目 / 全部） | `RiskConfirmation`（基于 `Modal`，自带警告图标、勾选确认与「确认按钮在勾选前保持禁用」的门禁） |
 | 全部删除、取消归档、图标按钮 | `Button`（`outline` / `ghost` 变体与 `sm` / `md` 尺寸） |
-| 右侧 Sidebar「已归档」tab | `ctx.sidebarRightTabs` 注册页面类型（kind `archive`，引导页入口胶囊）+ keyed `sidebar.right.pane.tab` 正文与 `sidebar.right.pane.tab.title` chip 图标；正文接收框架注入的 `useSessions` / `useWorkspaces`，按面板窄列自适应布局；提示条「查看」经 `ctx.sidebarRight.openTab('archive')` 打开它。该列每会话一份，因此主视图没有会话时「查看」先经 `ctx.uiWorkspace.openSession` 打开最近的非归档会话（一个都没有时 `startSession` 新开一个空会话），再等 seat 挂载后打开 tab；是否有会话打开读会话摘要的 `retainedBy.mainView`（会话列表快照本身没有 current 字段） |
+| 右侧 Sidebar「已归档」tab | 通过 `ctx.inject(['sidebarRightTabs'], ...)` 等待服务后 `sidebarRightTabs.register` 注册页面类型（kind `archive`，引导页入口胶囊）；keyed `sidebar.right.pane.tab` 正文与 `sidebar.right.pane.tab.title` chip 图标经 `ctx.slots.inject` 注册；正文接收框架注入的 `useSessions` / `useWorkspaces`，按面板窄列自适应布局 |
 | 图标 | `IconArchiveOutlineRegular`、`IconTrashOutlineRegular`、`IconSearchOutlineRegular`、`IconChevronDownOutlineRegular`、`IconEllipsisOutlineRegular`、`IconFolderOpenRegular`、`IconCloseOutlineRegular`（dsh 0.1.7 的尺寸中性权重名，`Regular` 为 1px 描边） |
 
 `@deepseek-ai/dsh-client-ui-primitives` 是 DSH 内核在启动时注入浏览器模块表的基础模块，因此无需在 `dsh.client.external` 中声明。插件自己的样式只剩下组件无法表达的布局、下拉底色、一个破坏性强调色和滚动条皮肤。
@@ -50,7 +50,7 @@
 
 ## 安装
 
-需要 dsh 0.2.2-rc.1+、Node.js 24.9+ 和 pnpm（`engines` 声明为 `dsh >=0.2.2-rc.1 <0.3.0-0`、`node >=24.9.0`；0.10.0 起按 0.2.2 的会话持久化快照、原生 `unarchiveSession`、右侧栏与设置区契约校准，不再适配更早的 dsh 版本）。
+需要 dsh 0.4.0-rc.1+、Node.js 24.9+ 和 pnpm（`engines` 声明为 `dsh >=0.4.0-rc.1 <0.5.0-0`、`node >=24.9.0`；0.12.0 起按 0.4 的 `workspaceRegistry.deleteSession`、`ctx.slots.inject` 延迟注册与右侧栏服务等待契约校准，不再兼容 0.2.x / 0.3.x）。
 
 ```sh
 git clone https://github.com/huahai0202/dsh-plugin.git
@@ -60,9 +60,11 @@ dsh plugin --profile web add ./dsh-better-archive
 
 安装完成后重启 `dsh web`。插件会自动加入该 profile 的 `dsh.profile.bundles`；若未自动加入，请在该数组中添加 `"dsh-better-archive"`，然后重启 DSH Web。
 
-> 0.11.1 修复 0.11.0 引入的崩溃。① **`ctx.baseDir` 不是 Context 的属性**：`baseDir` 只存在于 `hmr` 服务上，直接当属性读在 Cordis 下会抛 `cannot get property "baseDir" without inject`，`/archived/entries` 整条路由随之 500——界面因此显示「无法读取待删除状态」。现在按 `@deepseek-ai/dsh-home-paths` 的文档规则自行解析：优先 `$DSH_HOME`（去空白，空值视为未设），否则 `~/.dsh`；偏好文件落在 `<DSH_HOME>/plugin-data/dsh-better-archive/entries.json`。该包不能从 profile 插件里解析到，所以没有 import 它，只复刻那两条规则。② **图标左右不对称**：盖沿、箱体、把手原先各自偏移（中心分别是 8.6 / 8.0 / 8.3），现在统一对齐到 16 单位网格的中心 x=8，并按 1.5 描边内缩 0.75；竖直方向改为按**墨迹范围**而非名义包围盒居中，translate 由 6.8 / 8.13 解出，墨迹中心精确落在 (18,18)。新增一条测试守 `ctx` 属性读取：只有 Cordis 核心成员和 `inject` 里声明的服务才能当属性读，其余必须走 `ctx.get()`。
+> 0.12.0 适配 DSH 0.4（本机按 0.4.0-rc.2 核对了 `app.asar` 内的宿主与客户端实现）。① **兼容范围**：`engines.dsh` 改为 `>=0.4.0-rc.1 <0.5.0-0`；旧范围 `>=0.2.2-rc.1 <0.3.0-0` 在 0.4.0-rc.2 上会被宿主直接判为不兼容并跳过 bundle。本版删除了针对 0.2.x 的私有删除链路，因此不再声明兼容 0.2.x。② **删除链路改走官方 API**：永久删除改调 `workspaceRegistry.deleteSession(sessionId)`，由 DSH 完成停止活跃持有者、获取写锁/删除预留、先删子代理与侧边会话后代、删除存储历史、清理 header index / workspace / archive / pin 集合并广播 `workspace/session-deleted`。插件不再调用 `enqueueOperation` / `requireState` / `setState` / `replaceHeaderIndex`、`detachSession` / `attachSession`，不再直接 `rm` 会话目录，也不再按 JSONL 后端限定删除（后端只要支持删除即可）；相应的 `.dsh-better-archive-delete-pending` 重启待删标记、`/archived/pending` 与 `/archived/clear-pending` 路由、客户端待删除缓存全部移除。③ **客户端槽位改 0.4 契约**：4 处 slot 贡献（`settings.section`、`sidebar.right.pane.tab`、`sidebar.right.pane.tab.title`、`plugins.bundle.config`）改为 `ctx.slots.inject(name, () => ctx.slots.register(...))`；0.4 下向未声明 slot 直接 `register` 会在激活时抛 `slot "..." is not declared`，而 `plugins.bundle.config` 由插件管理器在 bundle 列表 Remote 返回后才声明，尤其依赖该等待。④ **右侧栏服务等待**：`sidebarRightTabs` 不再在 apply 时只查一次（旧代码拿不到只打 warning 且没有实现注释里说的重试），改为 `ctx.inject(['sidebarRightTabs'], ...)`；服务晚到时只有右侧栏入口延迟，设置区与插件卡片照常注册；服务被替换/卸载时对应表面自动撤回。⑤ **删除通知**：改为监听 DSH 的 `workspace/session-deleted`，为事件里每个 gone 成员（根会话及子代理/侧边会话）补发 `api-session/removed`，覆盖面同时包括本插件路由发起和其他调用方发起的删除。⑥ 测试按 0.4 契约重写：Host 用只暴露 `deleteSession` 与 `archivedSessionIds` 的假 registry（完全不含旧私有方法）验证即时删除、活跃会话、项目匹配、多选、部分失败、后代通知与同源校验；客户端用严格 `SlotRegistry` 假实现（未声明即抛错）验证四个槽位都能等声明到达、`sidebarRightTabs` 晚到补挂、入口开关就地撤回/重挂，并断言旧 pending 机制不再残留。
 
-> 0.11.0 两处产品改动。① **插件页新增「面板入口」设置卡片**：挂在 `plugins.bundle.config` 槽位（`key` 为包名），和 Jet Hub 那类卡片的形态一致——两个独立开关分别控制「右侧栏『已归档』页」与「设置页『已归档』一节」，可同时开启也可只留一个，两个都关会被 Host 拒绝（否则归档列表无处可达）。切换是**就地生效**的：偏好存在 `<profile>/plugin-data/dsh-better-archive/entries.json`，客户端据此注册 / 撤回对应的槽位，不需要刷新页面，也没有走 `configEditor`——那是改 profile patch 并重启插件的路径，对一个显隐开关太重了。偏好读取带序号守卫，启动时的 GET 不会覆盖用户刚做的选择。② **重画图标**：保留与相邻插件一致的 36×36 圆角蓝底与蓝渐变，把「盒子 + 箭头」换成抽屉造型（重盖沿、浅箱体、实心把手），因为旧符号缩到 18–20px 会糊成一团；新符号在 18px 下仍能看出抽屉轮廓，浅色与深色主题都验证过。
+> 0.11.1 修复 0.11.0 引入的崩溃。① **`ctx.baseDir` 不是 Context 的属性**：`baseDir` 只存在于 `hmr` 服务上，直接当属性读在 Cordis 下会抛 `cannot get property "baseDir" without inject`，`/archived/entries` 整条路由随之 500——界面因此显示「无法读取待删除状态」。现在按 `@deepseek-ai/dsh-home-paths` 的文档规则自行解析：优先 `$DSH_HOME`（去空白，空值视为未设），否则 `~/.dsh`；偏好文件落在 `<DSH_HOME>/plugin-data/better-archive/entries.json`。该包不能从 profile 插件里解析到，所以没有 import 它，只复刻那两条规则。② **图标左右不对称**：盖沿、箱体、把手原先各自偏移（中心分别是 8.6 / 8.0 / 8.3），现在统一对齐到 16 单位网格的中心 x=8，并按 1.5 描边内缩 0.75；竖直方向改为按**墨迹范围**而非名义包围盒居中，translate 由 6.8 / 8.13 解出，墨迹中心精确落在 (18,18)。新增一条测试守 `ctx` 属性读取：只有 Cordis 核心成员和 `inject` 里声明的服务才能当属性读，其余必须走 `ctx.get()`。
+
+> 0.11.0 两处产品改动。① **插件页新增「面板入口」设置卡片**：挂在 `plugins.bundle.config` 槽位（`key` 为包名），和 Jet Hub 那类卡片的形态一致——两个独立开关分别控制「右侧栏『已归档』页」与「设置页『已归档』一节」，可同时开启也可只留一个，两个都关会被 Host 拒绝（否则归档列表无处可达）。切换是**就地生效**的：偏好存在 `<profile>/plugin-data/better-archive/entries.json`，客户端据此注册 / 撤回对应的槽位，不需要刷新页面，也没有走 `configEditor`——那是改 profile patch 并重启插件的路径，对一个显隐开关太重了。偏好读取带序号守卫，启动时的 GET 不会覆盖用户刚做的选择。② **重画图标**：保留与相邻插件一致的 36×36 圆角蓝底与蓝渐变，把「盒子 + 箭头」换成抽屉造型（重盖沿、浅箱体、实心把手），因为旧符号缩到 18–20px 会糊成一团；新符号在 18px 下仍能看出抽屉轮廓，浅色与深色主题都验证过。
 
 > 0.10.3 取消归档改走官方 Remote。DSH 在客户端暴露了 `ctx.workspaces.unarchiveSession(sessionId)`（背后是 `remote.workspace.unarchiveSession`），它本身就是一条完整通道：调用 Host 的 `workspaceRegistry.unarchiveSession`、触发 `workspace/session-unarchiving` 钩子、并把返回的归档集合装进共享模型，会话树与本面板因此同步刷新。所以插件删掉了自己那两条 `/archived/unarchive` 与 `/archived/unarchive-selected` 路由，只保留 `/archived/clear-pending` —— 待删除标记是插件自己的记账，必须在 DSH 取消归档之后清掉，否则下次重启会把刚恢复的会话删掉。批量取消归档没有 Remote 形态，改为逐个串行调用同一条官方路径。剩下的私有依赖只有删除链路，因为 DSH 没有任何公开的「删除会话」API。
 
@@ -151,29 +153,30 @@ npm pack --dry-run
 
 ## 删除行为
 
-永久删除只作用于已归档会话，操作前会要求确认。针对 DSH 0.2.2+ 的默认 JSONL 会话存储（冷读走 `stat(id)`，列表走快照形 `list()`，两者都带 `location: { kind: 'jsonl', path }`），插件会删除会话专属目录，同步移除对应的工作区与归档记账，并把这次消失通知给所有已连接的浏览器。`locate(header)` 仅作为快照没有 `location` 时的兜底（例如尚未落盘的活动会话）。
+永久删除只作用于已归档会话，操作前会要求确认。删除全部委托给 DSH 0.4 的 `workspaceRegistry.deleteSession(sessionId)`：
 
-DSH 的归档操作只会将会话从常规列表中隐藏，并不等于终止会话。删除行为取决于会话当前是否仍由 DSH 进程持有：
+- DSH 先向 `workspace/session-stop` 的监听方派发停止请求（`{ sessionIds }` 为删除集合全部成员，根会话在前），最多等待 `deleteReleaseTimeoutMs`，让活跃的会话持有者释放会话；若仍有其他进程占用，会在任何状态变更前拒绝删除。
+- 取得写锁与删除预留后，JSONL 后端会先把会话目录 rename 成残留名再删除，并按从后代到根的顺序移除存储历史；随后清理 header index、Workspace 记账、归档集合与固定集合，并通过 `workspace/session-deleted` 通告已消失的成员（根会话在前，随后是子代理与侧边会话）。
+- 只要持久化后端声明 `capabilities().delete` 为真即可工作（默认 JSONL 后端为真；可选 SQLite 后端当前为 false，删除会收到 DSH 的明确错误）。
 
 | 会话状态 | 点击删除后的行为 | 页面状态 |
 | --- | --- | --- |
-| 冷会话 | 立即永久删除会话目录，并同步移除工作区和归档记录 | 从界面中立即移除不再显示 |
-| 当前仍存活的会话 | 写入待删除标记，下次 DSH 启动时自动完成物理删除 | 界面立即隐藏该条目（隐藏状态跨界面重开保持，不闪现；物理删除在下次启动时自动完成） |
+| 冷会话 | 立即永久删除存储历史，并同步移除工作区和归档记录 | 从界面中立即移除，不再显示 |
+| 当前仍存活的会话 | DSH 立即停止并释放该会话（以及子代理/侧边会话），随后删除存储历史并清理记账；失败会在响应里报出错误，注册表状态保持原样 | 从界面中立即移除，无需重启 DSH |
 
-对于存活中的会话，插件已记录待删除标记，会在下次 DSH 重启启动时自动执行物理清理；取消归档会同时清掉标记，反悔即恢复。
+取消归档仍然走 DSH 的 `ctx.workspaces.unarchiveSession`。0.4 的删除是当场完成的，插件没有「已安排重启后删除」的中间状态，也不再有 `.dsh-better-archive-delete-pending` 标记或待删除查询 / 清理路由。
 
-每次**物理删除**（立即删除，以及重启时的待删除清理）都会补发一次 `api-session/removed`。浏览器里的会话列表只在页面加载时拉一次基线，删掉会话文件它并不知道；而这条会话此前之所以不显示，只是因为它在归档集合里——删除又把 id 从归档集合里拿掉了。少了这个事件，被删会话就会重新出现在左侧会话列表里，点开则因为没有会话文件而报「会话不存在」直到刷新页面。`api-session/removed` 是 DSH 在 `session/disposed` 上发的同一个事件（`dsh-api-session-controller`），也在 Host 转发白名单（`dsh-api-remotes`）里，浏览器收到后只摘掉这一行，不需要重拉整张列表。
+每次永久删除都会补发 `api-session/removed`。浏览器里的会话列表只在页面加载时拉一次基线，删掉会话记录它并不知道；而这条会话此前之所以不显示，只是因为它在归档集合里——删除又把 id 从归档集合里拿掉了。少了这个事件，被删会话就会重新出现在左侧会话列表里，点开则因为没有会话记录而报错，直到刷新页面。现在插件监听 DSH 的 `workspace/session-deleted` 事件，对事件里每个已消失的成员（含子代理/侧边会话）补发一次 `api-session/removed`；它和 `dsh-api-session-controller` 在 `session/disposed` 上发出的、经 `dsh-api-remotes` 白名单转发的 `api-session/removed` 是同一条通道，浏览器收到后只摘掉这一行，不需要重拉整张列表。
 
-批量删除可以同时处理冷会话和仍存活的会话；若中途失败，接口会报告已立即删除和已安排重启后删除的会话，并刷新页面状态。
+批量删除可以同时处理冷会话和仍存活的会话，按顺序逐条调用 `deleteSession`；若中途失败，响应会报告已经删除的会话列表（`deleted`）和剩余的归档集合（`archived`），页面会同步刷新状态。
 
-归档记账可能比会话文件活得更久（会话目录被手工删除、或后端不是 JSONL）。这类条目无法定位，插件不会让它拖垮整批操作：
+归档记账可能比会话数据活得更久（会话存储被手工删除，或当前后端读不到它）。这类条目不会拖垮整批操作：
 
 - 单个删除仍会明确失败并报出该会话，因为这是针对这一条的具体操作。
-- 批量删除（整个项目 / 全部）会跳过这类条目、删掉其余可删除的会话，并在响应的 `unresolved` 字段里列出没能定位的条目，页面会提示还有几条未能删除。这些条目仍留在归档列表里。
-- 取消归档不依赖会话文件，因此仍可用它把这类条目从列表里清掉。
-- 读取待删除状态会跳过这类条目（它们不可能带待删除标记），并在日志里记录一条警告。
+- 批量删除（整个项目 / 全部 / 多选）会跳过这类条目、删掉其余可删除的会话，并在响应的 `unresolved` 字段里列出没能解析的条目，页面会提示还有几条未能删除。这些条目仍留在归档列表里。
+- 取消归档不依赖会话数据，因此仍可用它把这类条目从列表里清掉。
 
-DSH 的内容寻址附件由 DSH 独立管理，因此不会随会话记录一起删除。
+DSH 的附件等内容寻址数据由 DSH 自己的机制管理，本插件不再直接删除任何文件。
 
 ## 开发接口
 
@@ -182,41 +185,35 @@ DSH 的内容寻址附件由 DSH 独立管理，因此不会随会话记录一�
 | 能力 | 通道 |
 | --- | --- |
 | 取消归档 | 客户端 `ctx.workspaces.unarchiveSession(sessionId)`（→ Host `remote.workspace.unarchiveSession` → `workspaceRegistry.unarchiveSession`，并触发 `workspace/session-unarchiving`） |
-| 归档集合读取 | 组件注入的标准 props `useWorkspaces(snapshot => snapshot.archivedSessionIds)`，走 workspace 快照推送 |
+| 永久删除 | Host `workspaceRegistry.deleteSession(sessionId)`（DSH 负责停止活跃会话、删除子会话与存储历史、清理 header index / workspace / archive / pin 记账并广播 `workspace/session-deleted`） |
+| 归档集合读取 | Host `workspaceRegistry.archivedSessionIds`；组件侧 `useWorkspaces(snapshot => snapshot.archivedSessionIds)` 快照推送 |
 | 会话列表 | 标准 props `useSessions`（`byId` / `ids` / `phase`），含 `retainedBy.mainView` |
-| 会话文件定位 | `sessionPersistence.stat(id)` / `list()` 快照上的 `location: { kind, path }` |
-| 界面挂载 | `ctx.slots.register` / `ctx.slots.inject`（`settings.section`、`sidebar.right.pane.tab`、`sidebar.right.pane.tab.title`） |
-| 右侧栏页面类型 | `ctx.sidebarRightTabs.register`（kind `archive` + 引导页入口胶囊） |
+| 会话表头 | live 会话 `ctx.get('sessions').get(id).header`，冷会话 `sessionPersistence.stat(id).header`（只用于判断归档条目是否可解析及项目归属，不再解析会话目录） |
+| 界面挂载 | `ctx.slots.inject(name, () => ctx.slots.register(...))`（`settings.section`、`sidebar.right.pane.tab`、`sidebar.right.pane.tab.title`、`plugins.bundle.config` 四处贡献都等待 slot 声明出现后再注册） |
+| 右侧栏页面类型 | `ctx.inject(['sidebarRightTabs'], ...)` 等待服务后调用 `sidebarRightTabs.register`（kind `archive` + 引导页入口胶囊） |
 | 文案 | `ctx.locale.register` / `ctx.get('locale')`，跟随 DSH 语言设置 |
 | HTTP 路由 | `ctx.webServer.register({ kind: 'exact', path, handler })` |
-| 会话消失通知 | `ctx.emit('api-session/removed', id)`（转发白名单内的 Host 事件） |
+| 会话消失通知 | 监听 `workspace/session-deleted`，对每个 gone 成员 `ctx.emit('api-session/removed', id)`（转发白名单内的 Host 事件） |
 
 ### 插件自己的路由
 
 | 路由 | 方法 | 用途 |
 | --- | --- | --- |
-| `/archived/pending` | `GET` | 查询标记为重启后删除的会话 |
-| `/archived/clear-pending` | `POST` | 清掉一个会话的待删除标记（DSH 取消归档之后调用） |
 | `/archived/entries` | `GET` / `POST` | 读取 / 写入两个面板入口的显隐偏好 |
-| `/archived/delete` | `POST` | 立即删除或安排重启后删除一个归档会话 |
-| `/archived/delete-selected` | `POST` | 删除或安排删除 `sessionIds` 列出的一组归档会话（多选批量操作） |
-| `/archived/delete-project` | `POST` | 删除或安排删除一个项目的全部归档会话 |
-| `/archived/delete-all` | `POST` | 删除或安排删除全部归档会话 |
+| `/archived/delete` | `POST` | 通过 DSH 的 `deleteSession` 永久删除一个归档会话 |
+| `/archived/delete-selected` | `POST` | 永久删除 `sessionIds` 列出的一组归档会话（多选批量操作） |
+| `/archived/delete-project` | `POST` | 永久删除一个项目的全部归档会话 |
+| `/archived/delete-all` | `POST` | 永久删除全部归档会话 |
 
-三个删除路由返回 `{ archived, deleted, scheduled }`（`archived` 为删除后剩余的归档 id，`deleted` 为已立即删除的数量，`scheduled` 为已安排重启后删除的 id）。两个批量路由在有条目无法定位时额外返回 `unresolved: [{ id, error }]`。取消归档不再有插件路由。
+四个删除路由返回 `{ archived, deleted }`（`archived` 为删除后剩余的归档 id 列表，`deleted` 为已删除的数量）；批量删除路由在有条目无法解析时额外返回 `unresolved: [{ id, error }]`，中途失败时错误响应带 `{ error, deleted, archived }`（`deleted` 为已删除的 id 列表）。取消归档不再有插件路由，旧的 `/archived/pending` 与 `/archived/clear-pending` 已在 0.12.0 移除。
 
-### 仍然是私有的部分
+### 不再依赖私有接口
 
-DSH **没有**任何公开的「删除会话」能力 —— `WorkspaceRegistry`、Session Controller、Remote 三处都没有。永久删除因此只能靠下面这些非公开面，这是本插件唯一无法官方化的地方：
+0.11 及更早版本的删除链路依赖 `workspaceRegistry.enqueueOperation` / `requireState` / `setState` / `replaceHeaderIndex`、`workspace.detachSession` / `attachSession`、`sessionPersistence.locate` 以及直接 `rm()` 会话目录。0.12.0 起 DSH 0.4 提供了公开的删除编排，这些私有调用全部移除：
 
-| 用到的私有面 | 为什么没有替代 |
-| --- | --- |
-| `workspaceRegistry.enqueueOperation` / `requireState` / `setState` / `replaceHeaderIndex` | 源码里是 `private`；没有公开的「移除归档 id」「改写归档集合」方法 |
-| `workspace.detachSession` / `attachSession` | `Workspace` 接口公开，但没有「删除会话」的配套语义 |
-| `sessionPersistence.locate(header)` | 抽象基类只有 `create/open/flush/stat/list`；`location` 只出现在 jsonl 后端的快照上，插件用它算目录时以快照优先、`locate` 兜底 |
-| 直接 `rm()` 会话 JSONL 目录 | 没有删除 API，只能自己删文件 |
-
-这些调用都带能力探测：缺方法会抛明确错误而不是静默失败，DSH 升级破坏私有面时会在操作时报出 `unsupported DSH workspace registry: missing …`。
+- Host 只用 `workspaceRegistry.archivedSessionIds` 读取归档集合、`workspaceRegistry.deleteSession(sessionId)` 执行删除、`sessionPersistence.stat(id)` 与 `sessions.get(id).header` 解析会话表头；不再知道存储格式、会话目录位置或后端类型。
+- 启动时会做能力检查：缺少 `workspaceRegistry.deleteSession` 或 `archivedSessionIds` 会立刻抛 `unsupported DSH workspace registry: missing …`，缺少 `sessionPersistence.stat` 会抛 `unsupported DSH session persistence: missing stat`，不会静默失败。
+- 大范围删除路由在插件内用一条 Promise 队列串行（`deleteSession` 本身也会串行化删除），避免并发请求先解析到同一归档条目再重复删除。
 
 ## 目录
 

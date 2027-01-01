@@ -1,7 +1,7 @@
 {
   "name": "dsh-better-archive",
   "description": "Sidebar Archived entry + archived-session panel with unarchive and delete, for the DeepSeek Harness web GUI",
-  "version": "0.11.1",
+  "version": "0.12.0",
   "type": "module",
   "icon": "./icon.svg",
   "main": "lib/index.js",
@@ -60,7 +60,7 @@
   },
   "engines": {
     "node": ">=24.9.0",
-    "dsh": ">=0.2.2-rc.1 <0.3.0-0"
+    "dsh": ">=0.4.0-rc.1 <0.5.0-0"
   },
   "scripts": {
     "test": "node --test"

@@ -1,46 +1,34 @@
 /**
  * Archived-panel plugin, host half.
  *
- * Provides the unarchive capability DSH's WorkspaceRegistry lacks. The
- * registry exposes `archiveSession` and the durable `archivedSessionIds`
- * getter, but no way to remove an id. This half registers HTTP routes on
- * the DSH web server:
+ * DSH 0.4 owns session deletion (`workspaceRegistry.deleteSession`), so this
+ * half only adds the HTTP surface the browser panel calls:
  *
- *   GET  /archived/pending           -> { pending: [id...] }
- *   POST /archived/unarchive         -> body { sessionId } -> { archived: [id...] }
- *   POST /archived/unarchive-selected -> body { sessionIds: [id...] } -> { archived: [id...] }
- *   POST /archived/delete            -> body { sessionId } -> deletion result
+ *   POST /archived/delete          -> body { sessionId } -> deletion result
  *   POST /archived/delete-all      -> body { confirm: true } -> deletion result
  *   POST /archived/delete-project  -> body { cwd } -> deletion result
  *   POST /archived/delete-selected -> body { sessionIds: [id...] } -> deletion result
+ *   GET/POST /archived/entries     -> panel entry visibility preference
  *
- * A "deletion result" is `{ archived, deleted, scheduled }`, plus `unresolved`
+ * A "deletion result" is `{ archived, deleted }`, plus `unresolved`
  * (`[{ id, error }]`) from the bulk routes when archive entries outlived their
- * artifacts. Unresolvable entries stay archived rather than failing the request,
- * so an operation on many sessions is never blocked by one unreadable id.
+ * stored session data. Unresolvable entries stay archived rather than failing
+ * the request, so an operation on many sessions is never blocked by one
+ * unreadable id.
  *
- * Every committed deletion also raises DSH's own client-visible removal signal
- * (`api-session/removed`); see `notifySessionRemoved` for why deleting the
- * artifact alone leaves a dead row in the sidebar's session list.
- *
- * DSH API notes: `workspaceRegistry.unarchiveSession(id)` exists since dsh
- * 0.2.2, but there is no batch unarchive and no session deletion at all. The
- * compatibility adapter below therefore capability-checks the registry's
- * runtime mutation methods and performs every write through its operation
- * queue. This keeps the registry cache, domain events, and host operations on
- * one serialization path. Session deletion is intentionally specific to DSH's
- * default JSONL persistence backend, whose parent directory is owned by
- * exactly one session. Persistence is read through `stat(id)` (answering
- * `{ header, revision, sizeBytes, location }`, or `undefined` when absent) and
- * the snapshot-shaped `list()` (`{ header, ... }` per entry). dsh 0.2.2 puts
- * the artifact `location` on those snapshots; `locate(header)` remains the
- * fallback for an unmaterialized live session and for older backends.
+ * Every permanent deletion goes through `workspaceRegistry.deleteSession`:
+ * DSH stops live holders, takes deletion reservations, removes stored history
+ * (descendants first), updates the header index, Workspace accounts and the
+ * archive/pin sets, and dispatches `workspace/session-deleted` with every
+ * member that is gone. This plugin listens for that event and forwards DSH's
+ * own `api-session/removed` to connected browsers for each gone id, so the
+ * left-hand session list drops rows whose records no longer exist.
  *
  * The browser half (lib/client.js) is discovered by client-modules through
  * the `dsh.client` declaration in package.json and calls these routes with
  * plain fetch (same origin as the web app).
  */
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, normalize } from 'node:path'
 
@@ -51,10 +39,6 @@ const DSH_HOME_ENV = 'DSH_HOME'
 
 /** Host services required before mounting. */
 const inject = ['webServer', 'workspaceRegistry', 'sessionPersistence', 'sessions']
-
-const REGISTRY_MUTATION_METHODS = ['enqueueOperation', 'requireState', 'setState', 'replaceHeaderIndex']
-const PERSISTENCE_METHODS = ['list']
-const DELETE_PENDING_MARKER = '.dsh-better-archive-delete-pending'
 
 class HttpError extends Error {
   constructor(status, message, details = {}) {
@@ -157,30 +141,27 @@ function sameCwd(left, right) {
   return typeof left === 'string' && normalize(left).toLowerCase() === normalize(right).toLowerCase()
 }
 
-/** Fail clearly when a DSH upgrade removes the runtime compatibility surface. */
-function assertRegistryMutationApi(registry) {
-  const missing = REGISTRY_MUTATION_METHODS.filter((method) => typeof registry?.[method] !== 'function')
+/** Fail clearly when DSH does not expose the 0.4 deletion/archive surface. */
+function assertRegistryApi(registry) {
+  const missing = typeof registry?.deleteSession === 'function' ? [] : ['deleteSession']
+  if (!Array.isArray(registry?.archivedSessionIds)) missing.push('archivedSessionIds')
   if (missing.length > 0) {
     throw new Error(`unsupported DSH workspace registry: missing ${missing.join(', ')}`)
   }
 }
 
-/** Fail clearly when the persistence backend is not the expected shape. */
+/** Fail clearly when the persistence backend cannot answer `stat(id)`. */
 function assertPersistenceApi(persistence) {
-  const missing = PERSISTENCE_METHODS.filter((method) => typeof persistence?.[method] !== 'function')
-  if (typeof persistence?.stat !== 'function') missing.push('stat')
-  if (missing.length > 0) {
-    throw new Error(`unsupported DSH session persistence: missing ${missing.join(', ')}`)
+  if (typeof persistence?.stat !== 'function') {
+    throw new Error('unsupported DSH session persistence: missing stat')
   }
 }
 
-/** Read one stored session's snapshot: `stat(id)` answers `{ header, location, ... }` or `undefined`. */
+/** Read one stored session's snapshot: `stat(id)` answers `{ header, ... }` or `undefined`. */
 async function readStoredSnapshot(persistence, id) {
   try {
     return await persistence.stat(id)
   } catch {
-    // A live Session whose artifact is not readable yet still has a header from
-    // the live store, and its pending marker is written against the locator.
     return undefined
   }
 }
@@ -190,72 +171,37 @@ async function readStoredHeader(persistence, id) {
   return (await readStoredSnapshot(persistence, id))?.header
 }
 
-/** List every stored session header; `list()` yields `{ header, ... }` snapshots. */
-async function listStoredHeaders(persistence) {
-  const listed = await persistence.list()
-  return listed.map((entry) => entry.header)
+function archivedIds(registry) {
+  return registry.archivedSessionIds.map(String)
 }
 
 /**
- * The JSONL artifact a session's directory belongs to.
+ * Resolve one archived id to its header.
  *
- * dsh 0.2.2 answers artifact locations on the `stat`/`list` snapshots, which is
- * the authoritative source: an unmaterialized session has no file yet, and a
- * live one may be mid-flush. The backend's own `locate(header)` stays as the
- * fallback because it computes the path from the immutable header alone, which
- * is exactly what writing a pending marker needs before the file exists.
+ * Live sessions carry their header in the session store; cold sessions answer
+ * it from `persistence.stat(id)`. Only an id with neither is unresolvable
+ * (its stored history vanished while the archive entry survived, or the
+ * backend cannot read it). Deletion itself is delegated to DSH, which works
+ * with any persistence backend that supports deletion, not only JSONL.
  */
-function artifactLocation(persistence, snapshot, header) {
-  const location = snapshot?.location
-  if (location !== undefined && location.kind === 'jsonl') return location
-  if (typeof persistence?.locate === 'function') {
-    const fallback = persistence.locate(header)
-    if (fallback !== undefined && fallback.kind === 'jsonl') return fallback
-  }
-  return undefined
-}
-
-function archivedIds(registry) {
-  return registry.requireState().archivedSessionIds.map(String)
-}
-
-/** Remove one id from the archive set, returning a fresh state object. */
-function removeArchiveId(state, id) {
-  return {
-    ...state,
-    archivedSessionIds: state.archivedSessionIds.filter((sid) => String(sid) !== id),
-  }
-}
-
 async function archivedSessionRecord(ctx, persistence, id) {
   const live = ctx.get('sessions').get(id)
-  let snapshot
-  let meta
-  if (live !== undefined) {
-    meta = live.header
-    snapshot = await readStoredSnapshot(persistence, id)
-  } else {
-    snapshot = await readStoredSnapshot(persistence, id)
-    meta = snapshot?.header
-  }
+  if (live?.header !== undefined) return { id: String(id), meta: live.header }
+  const meta = await readStoredHeader(persistence, id)
   if (meta === undefined) {
-    throw new Error(`session '${id}' does not have a JSONL artifact`)
+    throw new Error(`session '${id}' has no stored session data`)
   }
-  const location = artifactLocation(persistence, snapshot, meta)
-  if (location === undefined) {
-    throw new Error(`session '${id}' does not have a JSONL artifact`)
-  }
-  return { id: String(id), meta, directory: dirname(location.path) }
+  return { id: String(id), meta }
 }
 
 /**
- * Resolve archived ids to their on-disk records, one id at a time, collecting
- * instead of propagating the failures.
+ * Resolve archived ids to their records, one id at a time, collecting instead
+ * of propagating the failures.
  *
- * An archive entry can outlive its artifact (the session directory was removed
- * by hand, or the backend is not JSONL). Such an id is unusable but it must not
- * take down an operation whose other targets are perfectly deletable, so callers
- * get the unreadable ids separately and decide what to report.
+ * An archive entry can outlive its stored data (the session was removed by
+ * hand, or persistence stopped answering for it). Such an id is unusable but
+ * it must not take down an operation whose other targets are deletable, so
+ * callers get the unreadable ids separately and decide what to report.
  *
  * @returns `{ records, unresolved }`, where `unresolved` holds `{ id, error }`.
  */
@@ -272,205 +218,51 @@ async function resolveArchivedRecords(ctx, persistence, ids) {
   return { records, unresolved }
 }
 
-/**
- * Session artifact directories already resolved in this process, one map per
- * persistence backend.
- *
- * A session's directory is a pure function of the backend root, its immutable
- * header `cwd`, and its immutable id, so a resolved mapping stays valid for the
- * life of the process. Only the pending-deletion read memoizes: it needs nothing
- * but directories to probe marker files, and re-reading every header (a
- * directory scan plus a zstd-decoded first line per session) to recompute a
- * directory it already knows is the one avoidable cost there. Deletion never
- * reads this cache — it must keep asking persistence whether the artifact is
- * really there.
- */
-const resolvedDirectories = new WeakMap()
-
-/** The directory memo for one backend, created on first use. */
-function directoryCache(persistence) {
-  let cache = resolvedDirectories.get(persistence)
-  if (cache === undefined) {
-    cache = new Map()
-    resolvedDirectories.set(persistence, cache)
-  }
-  return cache
-}
-
-/**
- * Resolve archived ids to directories for the marker probe, memoizing what this
- * process already resolved and falling back to a full header read for the rest.
- *
- * An id whose artifact is gone is reported through `unresolved` on the attempt
- * that discovers it. A memoized id cannot become unreachable through this
- * plugin: the delete path drops the archive entry in the same committed
- * operation that removes the directory, and a session whose artifact is gone can
- * never be re-archived. A directory removed by hand after being memoized
- * therefore costs only the diagnostic warning, never a wrong pending answer —
- * the marker probe still reads the real file.
- *
- * @returns `{ records, unresolved }`, where `records` entries answer `id` and
- * `directory`, and `unresolved` holds `{ id, error }`.
- */
-async function resolvePendingDirectories(ctx, persistence, ids) {
-  const cache = directoryCache(persistence)
-  const records = []
-  const unresolved = []
-  for (const id of ids) {
-    const memoized = cache.get(id)
-    if (memoized !== undefined) {
-      records.push({ id, directory: memoized })
-      continue
-    }
-    try {
-      const record = await archivedSessionRecord(ctx, persistence, id)
-      cache.set(record.id, record.directory)
-      records.push(record)
-    } catch (error) {
-      unresolved.push({ id, error })
-    }
-  }
-  return { records, unresolved }
-}
-
-function pendingMarkerPath(record) {
-  return join(record.directory, DELETE_PENDING_MARKER)
-}
-
-async function hasPendingDeletion(record) {
-  try {
-    await access(pendingMarkerPath(record))
-    return true
-  } catch (error) {
-    if (error?.code === 'ENOENT') return false
-    throw error
-  }
-}
-
-async function markPendingDeletion(record) {
-  await mkdir(record.directory, { recursive: true })
-  await writeFile(pendingMarkerPath(record), 'delete after DSH restart\n', 'utf8')
-}
-
-async function clearPendingDeletion(record) {
-  await rm(pendingMarkerPath(record), { force: true })
-}
-
-function workspaceForSession(registry, id) {
-  return registry.list().find((entity) => entity.sessionIds.includes(id))
-}
-
-async function restoreDeleteState(registry, state, workspace, id, cause) {
-  const failures = [cause]
-  try {
-    await registry.setState(state)
-  } catch (error) {
-    failures.push(error)
-  }
-  if (workspace !== undefined) {
-    try {
-      await workspace.attachSession(id)
-    } catch (error) {
-      failures.push(error)
-    }
-  }
-  if (failures.length > 1) {
-    throw new AggregateError(failures, `failed to delete session '${id}' and restore its archive state`)
-  }
-  throw cause
-}
-
-async function refreshHeaderIndex(ctx, registry, persistence) {
-  try {
-    await registry.replaceHeaderIndex(await listStoredHeaders(persistence))
-    return undefined
-  } catch (error) {
-    const warning = `session header index refresh failed: ${errorMessage(error)}`
-    if (typeof ctx.logger?.warn === 'function') ctx.logger.warn(`[better-archive] ${warning}`)
-    else console.warn(`[better-archive] ${warning}`)
-    return warning
-  }
-}
-
-/** Delete a cold archived session, or persist a marker while it is still live. */
-async function deleteOrScheduleArchivedSession(ctx, registry, record) {
-  const state = registry.requireState()
-  if (!state.archivedSessionIds.some((sid) => String(sid) === record.id)) {
+/** Delete one archived session through DSH's own deletion orchestration. */
+async function deleteArchivedSession(registry, record) {
+  if (!archivedIds(registry).includes(record.id)) {
     throw new Error(`session '${record.id}' is not archived`)
   }
-
-  const sessions = ctx.get('sessions')
-  if (sessions.get(record.id) !== undefined) {
-    await markPendingDeletion(record)
-    return { archived: state.archivedSessionIds.map(String), scheduled: true }
-  }
-
-  const workspace = workspaceForSession(registry, record.id)
-  const next = removeArchiveId(state, record.id)
-  try {
-    if (workspace !== undefined) await workspace.detachSession(record.id)
-    await registry.setState(next)
-    await rm(record.directory, { recursive: true, force: true })
-  } catch (error) {
-    await restoreDeleteState(registry, state, workspace, record.id, error)
-  }
-
-  // The artifact is gone and its archive entry with it, so a connected client
-  // must be told the session no longer exists — otherwise the row it still holds
-  // becomes visible again the moment the archive set stops hiding it.
-  notifySessionRemoved(ctx, record.id)
-
-  return { archived: next.archivedSessionIds.map(String), scheduled: false }
+  await registry.deleteSession(record.id)
 }
 
-async function deleteRecords(ctx, registry, records) {
+async function deleteRecords(registry, records) {
   const deleted = []
-  const scheduled = []
-  let archived = archivedIds(registry)
   for (const record of records) {
     try {
-      const result = await deleteOrScheduleArchivedSession(ctx, registry, record)
-      archived = result.archived
-      if (result.scheduled) scheduled.push(record.id)
-      else deleted.push(record.id)
+      await deleteArchivedSession(registry, record)
+      deleted.push(record.id)
     } catch (error) {
-      const completed = deleted.length + scheduled.length
-      if (completed === 0) throw error
+      if (deleted.length === 0) throw error
+      const completed = deleted.length
       throw new HttpError(
         500,
-        `${completed} session operation(s) completed before '${record.id}' failed: ${errorMessage(error)}`,
-        { deleted, scheduled, archived: archivedIds(registry) },
+        `${completed} session(s) were deleted before '${record.id}' failed: ${errorMessage(error)}`,
+        { deleted, archived: archivedIds(registry) },
       )
     }
   }
-  return { archived, deleted, scheduled }
-}
-
-function logCleanupWarning(ctx, id, error) {
-  const warning = `[better-archive] pending deletion for session '${id}' failed: ${errorMessage(error)}`
-  if (typeof ctx.logger?.warn === 'function') ctx.logger.warn(warning)
-  else console.warn(warning)
+  return { archived: archivedIds(registry), deleted }
 }
 
 /**
  * Tell every connected web client that one session no longer exists.
  *
- * Deleting the artifact behind DSH's back is invisible to a browser that is
- * already connected: its session list holds the row it pulled when the page
- * loaded and re-pulls only on reconnect. DSH itself announces a vanished
- * session with `api-session/removed` — the event `dsh-api-session-controller`
- * raises on `session/disposed` and the browser answers by dropping exactly that
- * id (`ClientSessions.handleSessionRemoved`) — and `dsh-api-remotes` lists the
- * event on the Host's forwarded-event allowlist, so emitting it here reaches
- * every client without a full list re-pull.
+ * DSH announces a vanished session with `api-session/removed` — the event
+ * `dsh-api-session-controller` raises on `session/disposed` and the browser
+ * answers by dropping exactly that id (`ClientSessions.handleSessionRemoved`)
+ * — and `dsh-api-remotes` lists the event on the Host's forwarded-event
+ * allowlist, so emitting it here reaches every client without a full list
+ * re-pull. Permanent deletion removes the id from the archive set too, so
+ * without this event a row hidden only by that archive entry would reappear in
+ * the left-hand session tree and fail to open.
  *
- * The notification is not cosmetic. The same delete drops the id from the
- * archive set, and that archive entry was the only reason the row was hidden in
- * the first place, so without it the row reappears under the left-hand session
- * tree and opening it fails because its log is gone.
+ * The plugin emits this for every id DSH reports in `workspace/session-deleted`
+ * (root and its subagent/side-conversation descendants), which covers both
+ * cold and live deletions and partial outcomes where only some members left.
  *
  * @param ctx - plugin context carrying the Host event bus.
- * @param id - the session whose artifact was just removed.
+ * @param id - a session DSH confirmed is gone.
  */
 function notifySessionRemoved(ctx, id) {
   if (typeof ctx.emit !== 'function') return
@@ -483,56 +275,21 @@ function notifySessionRemoved(ctx, id) {
   }
 }
 
-async function pendingDeletionIds(ctx, registry, persistence) {
-  // An id whose artifact is gone cannot carry a marker, so it is skipped here:
-  // one stale entry must not fail the read the page loads with. This is the hot
-  // read — the page asks for it whenever it mounts — so it reuses directories
-  // this process already resolved instead of re-reading every session header.
-  const { records, unresolved } = await resolvePendingDirectories(ctx, persistence, archivedIds(registry))
-  for (const entry of unresolved) logCleanupWarning(ctx, entry.id, entry.error)
-
-  const pending = []
-  for (const record of records) {
-    try {
-      if (await hasPendingDeletion(record)) pending.push(record.id)
-    } catch (error) {
-      logCleanupWarning(ctx, record.id, error)
-    }
-  }
-  return pending
-}
-
-async function cleanupPendingDeletions(ctx, registry, persistence) {
-  const { records, unresolved } = await resolveArchivedRecords(ctx, persistence, archivedIds(registry))
-  for (const entry of unresolved) logCleanupWarning(ctx, entry.id, entry.error)
-
-  const deleted = []
-  for (const record of records) {
-    try {
-      if (!await hasPendingDeletion(record)) continue
-      const result = await deleteOrScheduleArchivedSession(ctx, registry, record)
-      if (!result.scheduled) deleted.push(record.id)
-    } catch (error) {
-      logCleanupWarning(ctx, record.id, error)
-    }
-  }
-  if (deleted.length > 0) await refreshHeaderIndex(ctx, registry, persistence)
-  return deleted
-}
-
-async function withHeaderRefresh(ctx, registry, persistence, operation) {
-  try {
-    const result = await operation()
-    if (!Number.isInteger(result?.deleted) || result.deleted === 0) return result
-    const warning = await refreshHeaderIndex(ctx, registry, persistence)
-    return warning === undefined ? result : { ...result, warning }
-  } catch (error) {
-    if (!Array.isArray(error?.details?.deleted) || error.details.deleted.length === 0) throw error
-    const warning = await refreshHeaderIndex(ctx, registry, persistence)
-    if (warning !== undefined && error instanceof HttpError) {
-      error.details = { ...error.details, warning }
-    }
-    throw error
+/**
+ * One in-process queue for this plugin's delete routes.
+ *
+ * DSH serializes deletions internally, but resolving records before calling
+ * `deleteSession` means two concurrent plugin requests could otherwise resolve
+ * the same archive entry and race into a duplicate delete. Serializing the
+ * plugin's own routes keeps each response's archive snapshot and partial
+ * accounting coherent without touching any registry-private write queue.
+ */
+function createSerialQueue() {
+  let tail = Promise.resolve()
+  return (operation) => {
+    const result = tail.then(operation, operation)
+    tail = result.then(() => undefined, () => undefined)
+    return result
   }
 }
 
@@ -587,92 +344,73 @@ function registerRoute(ctx, { path, method = 'POST', fields = [], run }) {
 function apply(ctx) {
   const registry = ctx.get('workspaceRegistry')
   const persistence = ctx.get('sessionPersistence')
-  assertRegistryMutationApi(registry)
+  assertRegistryApi(registry)
   assertPersistenceApi(persistence)
 
-  /** Run one operation on the registry's single serialization path. */
-  const queued = (operation) => registry.enqueueOperation(operation)
+  const serialize = createSerialQueue()
 
-  /** Deletion result as the routes report it: counts plus the surviving archive set. */
+  /** Deletion result as the routes report it: count plus the surviving archive set. */
   const deleteSummary = (result) => ({
     archived: result.archived,
     deleted: result.deleted.length,
-    scheduled: result.scheduled,
   })
 
   /** Delete every archived record `matches` accepts; no filter means all of them. */
-  const bulkDelete = (matches) => queued(() => withHeaderRefresh(ctx, registry, persistence, async () => {
+  const bulkDelete = (matches) => serialize(async () => {
     const { records, unresolved } = await resolveArchivedRecords(ctx, persistence, archivedIds(registry))
-    const summary = deleteSummary(await deleteRecords(ctx, registry, matches === undefined ? records : records.filter(matches)))
-    // Entries whose artifact is gone stay archived, so report them instead of
-    // failing the whole request; omitted entirely when every entry was readable.
+    const targets = matches === undefined ? records : records.filter(matches)
+    const summary = deleteSummary(await deleteRecords(registry, targets))
+    // Entries whose stored data is gone stay archived, so report them instead
+    // of failing the whole request; omitted entirely when every entry was readable.
     if (unresolved.length === 0) return summary
     return {
       ...summary,
       unresolved: unresolved.map((entry) => ({ id: entry.id, error: errorMessage(entry.error) })),
     }
-  }))
+  })
 
   /**
    * Delete an explicit id set. Only the listed ids are resolved: resolving the
    * whole archive set to filter it afterwards would read every stored header
-   * (a directory scan plus a decoded first line each) to delete a handful.
-   * Ids not currently archived are skipped before resolution, so they neither
-   * fail the batch nor appear in `unresolved`.
+   * to delete a handful. Ids not currently archived are skipped before
+   * resolution, so they neither fail the batch nor appear in `unresolved`.
    */
-  const bulkDeleteIds = (sessionIds) => queued(() => withHeaderRefresh(ctx, registry, persistence, async () => {
+  const bulkDeleteIds = (sessionIds) => serialize(async () => {
     const archived = archivedIds(registry)
     const targets = sessionIds.filter((id) => archived.includes(id))
     const { records, unresolved } = await resolveArchivedRecords(ctx, persistence, targets)
-    const summary = deleteSummary(await deleteRecords(ctx, registry, records))
+    const summary = deleteSummary(await deleteRecords(registry, records))
     if (unresolved.length === 0) return summary
     return {
       ...summary,
       unresolved: unresolved.map((entry) => ({ id: entry.id, error: errorMessage(entry.error) })),
     }
-  }))
-
-  // A marker survives a DSH restart while the in-memory live-session store does
-  // not. Cleanup failures are logged and retried on a later startup.
-  queued(() => cleanupPendingDeletions(ctx, registry, persistence))
-    .catch((error) => logCleanupWarning(ctx, 'startup', error))
-
-  // List sessions scheduled for deletion after restart.
-  registerRoute(ctx, {
-    path: '/archived/pending',
-    method: 'GET',
-    run: async () => ({ pending: await queued(() => pendingDeletionIds(ctx, registry, persistence)) }),
   })
 
+  // DSH announces every permanent deletion on this event with the members that
+  // are gone (root first, then descendants) — whether this plugin or another
+  // caller deleted them. Forward each one to the browsers as the session-list
+  // removal they already understand.
+  ctx.effect(() => ctx.on('workspace/session-deleted', (request) => {
+    const sessionIds = Array.isArray(request?.sessionIds) ? request.sessionIds : []
+    for (const id of sessionIds) notifySessionRemoved(ctx, String(id))
+  }), 'better-archive: removal notifications')
 
   // Unarchiving has no route of its own: the browser calls DSH's own
   // `remote.workspace.unarchiveSession`, which reaches
   // `workspaceRegistry.unarchiveSession` and raises the
-  // `workspace/session-unarchiving` providers. See clearPendingDeletion usage
-  // below for the one part that stays plugin-owned (the deletion marker).
-  //
-  // The marker still has to be cleared, so `/archived/pending` keeps reporting
-  // and this route clears it for the id the Host just unarchived.
-  registerRoute(ctx, {
-    path: '/archived/clear-pending',
-    fields: ['sessionId'],
-    run: ({ sessionId }) => queued(async () => {
-      const record = await archivedSessionRecord(ctx, persistence, sessionId).catch(() => undefined)
-      if (record !== undefined) await clearPendingDeletion(record)
-      return { cleared: record !== undefined }
-    }),
-  })
+  // `workspace/session-unarchiving` providers.
 
   // Permanently delete one archived session. Its record is resolved on its own,
   // so an unrelated unreadable session cannot block this one.
   registerRoute(ctx, {
     path: '/archived/delete',
     fields: ['sessionId'],
-    run: ({ sessionId }) => queued(() => withHeaderRefresh(ctx, registry, persistence, async () => {
+    run: ({ sessionId }) => serialize(async () => {
       if (!archivedIds(registry).includes(sessionId)) throw new Error(`session '${sessionId}' is not archived`)
-      const records = [await archivedSessionRecord(ctx, persistence, sessionId)]
-      return deleteSummary(await deleteRecords(ctx, registry, records))
-    })),
+      const record = await archivedSessionRecord(ctx, persistence, sessionId)
+      return deleteSummary(await deleteRecords(registry, [record]))
+    }),
   })
 
   // Permanently delete every archived session.
